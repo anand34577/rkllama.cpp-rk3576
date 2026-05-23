@@ -25,6 +25,7 @@
 #include <limits>
 #include <sys/mman.h>
 #include <sstream>
+#include <fstream>
 
 #define UNUSED(x) (void)(x)
 
@@ -41,7 +42,7 @@ static std::vector<int32_t> parse_domain_list(const std::string& str) {
         auto dash_pos = token.find('-');
         if (dash_pos != std::string::npos) {
             int start = std::strtol(token.substr(0, dash_pos).c_str(), nullptr, 10);
-            int end = std::strtol(token.substr(dash_pos + 1).c_str(), nullptr, 10);
+            int end   = std::strtol(token.substr(dash_pos + 1).c_str(), nullptr, 10);
             for (int i = start; i <= end; ++i) result.push_back(i);
         } else {
             result.push_back(std::strtol(token.c_str(), nullptr, 10));
@@ -59,7 +60,7 @@ struct IOMMUDomainManager {
     const size_t max_domain_size = ((size_t) std::numeric_limits<int32_t>::max() - 65536);
 
     // Storage for domains and their sizes
-    std::unordered_map<int32_t, size_t> domain_sizes;
+    std::unordered_map<int32_t, size_t>          domain_sizes;
     std::unordered_map<int32_t, rknn_matmul_ctx> allocator_contexts;
 
     // Allowed domain IDs defined by the user
@@ -158,7 +159,7 @@ static IOMMUDomainManager g_domain_manager;
     do {                                                                \
         int ret = (stmt);                                               \
         if (ret < 0) {                                                  \
-            fprintf(stderr,"RKNN error %d at %s:%d: %s\n", ret,         \
+            fprintf(stderr,"RKNN error %d at %s:%d: %s\n", ret,        \
                 __FILE__, __LINE__, msg);                               \
             assert(false);                                              \
         }                                                               \
@@ -214,7 +215,7 @@ struct MatrixSegmentK {
 // Split B-matrix into N-segments for cores
 static std::vector<MatrixSegmentN> compute_n_segments(int N, const std::vector<int>& active_cores, int alignment) {
     std::vector<MatrixSegmentN> segments;
-    int num_cores = active_cores.size();
+    int num_cores = (int)active_cores.size();
 
     if (num_cores == 0) return segments;
 
@@ -225,8 +226,8 @@ static std::vector<MatrixSegmentN> compute_n_segments(int N, const std::vector<i
     for (int i = 0; i < num_cores; i++) {
         MatrixSegmentN seg;
         seg.offset_n = offset;
-        seg.size_n = base_segment_size;
-        seg.core_id = active_cores[i];
+        seg.size_n   = base_segment_size;
+        seg.core_id  = active_cores[i];
 
         if (i < remaining / alignment) {
             seg.size_n += alignment;
@@ -261,15 +262,15 @@ static std::vector<MatrixSegmentK> compute_k_segments(int K_op, int k_limit, int
 
 // RKNN buffer context
 struct ggml_backend_rknpu_buffer_context {
-    void* virtual_base;
-    size_t total_size;
+    void*       virtual_base;
+    size_t      total_size;
     std::string name;
 
     // RKNN buffers allocations for each tensor
     struct TensorAllocation {
         rknn_tensor_mem* mem = nullptr;
-        size_t size = 0;
-        int32_t iommu_domain_id = 0;
+        size_t           size = 0;
+        int32_t          iommu_domain_id = 0;
     };
     std::unordered_map<size_t, TensorAllocation> tensor_allocs;
 
@@ -295,7 +296,7 @@ struct ggml_backend_rknpu_buffer_context {
 
                 it->second.iommu_domain_id = g_domain_manager.assign_domain_memory(size);
                 rknn_matmul_ctx new_ctx = g_domain_manager.get_allocator_context(it->second.iommu_domain_id);
-                it->second.mem = rknn_create_mem(new_ctx, size);
+                it->second.mem  = rknn_create_mem(new_ctx, size);
                 it->second.size = size;
             }
             return it->second;
@@ -307,8 +308,8 @@ struct ggml_backend_rknpu_buffer_context {
 
         // Allocating a new buffer for the tensor
         TensorAllocation alloc;
-        alloc.mem = rknn_create_mem(alloc_ctx, size);
-        alloc.size = size;
+        alloc.mem            = rknn_create_mem(alloc_ctx, size);
+        alloc.size           = size;
         alloc.iommu_domain_id = domain_id;
 
         GGML_ASSERT(alloc.mem != nullptr && "Failed to allocate tensor memory via RKNN API");
@@ -321,21 +322,21 @@ struct ggml_backend_rknpu_buffer_context {
 
 // RKNN matmul operation context
 struct rknpu_matmul_context {
-    rknn_matmul_info info;
+    rknn_matmul_info    info;
     rknn_matmul_io_attr io_attr;
-    rknn_matmul_ctx ctx = 0;
+    rknn_matmul_ctx     ctx = 0;
 
-    bool b_bound = false;
+    bool                          b_bound = false;
     std::shared_ptr<rknn_tensor_mem> mem_B;
 
     rknpu_matmul_context(int M, int K, int N, rknn_matmul_type type, int32_t domain_id) {
         memset(&info, 0, sizeof(info));
-        info.M = M;
-        info.K = K;
-        info.N = N;
-        info.type = type;
-        info.B_layout = RKNN_MM_LAYOUT_NATIVE;
-        info.AC_layout = RKNN_MM_LAYOUT_NORM;
+        info.M               = M;
+        info.K               = K;
+        info.N               = N;
+        info.type            = type;
+        info.B_layout        = RKNN_MM_LAYOUT_NATIVE;
+        info.AC_layout       = RKNN_MM_LAYOUT_NORM;
         info.iommu_domain_id = domain_id;
 
         int ret = rknn_matmul_create(&ctx, &info, &io_attr);
@@ -354,22 +355,48 @@ struct rknpu_matmul_context {
 // Backend main context
 struct ggml_backend_rknpu_context {
     std::string name;
-    std::mutex mutex;
+    std::mutex  mutex;
 
     // RKNN matmul contexts cache (tensor_fd, offset, M, K, N, core_id, type, domain_id)
-    std::unordered_map<std::tuple<uintptr_t, size_t, int, int, int, int, int, int>, std::shared_ptr<rknpu_matmul_context>, TupleHasher> matmul_ctx_cache;
+    std::unordered_map<std::tuple<uintptr_t, size_t, int, int, int, int, int, int>,
+                       std::shared_ptr<rknpu_matmul_context>, TupleHasher> matmul_ctx_cache;
 
     // A-matrices cache (M, K, npu_type_a, domain_id)
-    std::unordered_map<std::tuple<int, int, int, int>, std::shared_ptr<rknn_tensor_mem>, TupleHasher> a_buffer_cache;
+    std::unordered_map<std::tuple<int, int, int, int>,
+                       std::shared_ptr<rknn_tensor_mem>, TupleHasher> a_buffer_cache;
 
     // C-matrices cache (M, N, core_id, npu_type_c, domain_id)
-    std::unordered_map<std::tuple<int, int, int, int, int>, std::shared_ptr<rknn_tensor_mem>, TupleHasher> c_buffer_cache;
+    std::unordered_map<std::tuple<int, int, int, int, int>,
+                       std::shared_ptr<rknn_tensor_mem>, TupleHasher> c_buffer_cache;
 
-    std::shared_ptr<rknpu_matmul_context> get_matmul_ctx(uintptr_t tensor_id, size_t offset, int M, int K, int N, int core_id, rknn_matmul_type type, int32_t domain_id) {
+    // -------------------------------------------------------------------------
+    // Map a logical core_id to the RKNN core mask.
+    //
+    // The active_cores list in the device config already enforces the correct
+    // cores for each SoC (e.g. {0,1} for RK3576, {0,1,2} for RK3588), so this
+    // function will only ever be called with valid core IDs for the running SoC.
+    // The 'default' branch (AUTO) is the safe catch-all; it will never emit the
+    // "Illegal job core_mask 4" error because RKNN_NPU_CORE_AUTO lets the driver
+    // choose whichever core is free.
+    // -------------------------------------------------------------------------
+    static rknn_core_mask core_id_to_mask(int core_id) {
+        switch (core_id) {
+            case 0:  return RKNN_NPU_CORE_0;
+            case 1:  return RKNN_NPU_CORE_1;
+            case 2:  return RKNN_NPU_CORE_2;   // Only reachable on RK3588
+            default: return RKNN_NPU_CORE_AUTO;
+        }
+    }
+
+    std::shared_ptr<rknpu_matmul_context> get_matmul_ctx(
+            uintptr_t tensor_id, size_t offset,
+            int M, int K, int N,
+            int core_id, rknn_matmul_type type, int32_t domain_id) {
+
         std::lock_guard<std::mutex> lock(mutex);
 
         auto key = std::make_tuple(tensor_id, offset, M, K, N, core_id, (int)type, (int)domain_id);
-        auto it = matmul_ctx_cache.find(key);
+        auto it  = matmul_ctx_cache.find(key);
         if (it != matmul_ctx_cache.end()) {
             return it->second;
         }
@@ -379,17 +406,15 @@ struct ggml_backend_rknpu_context {
             return nullptr;
         }
 
-        rknn_core_mask core_mask;
-        switch(core_id) {
-            case 0: core_mask = RKNN_NPU_CORE_0; break;
-            case 1: core_mask = RKNN_NPU_CORE_1; break;
-            case 2: core_mask = RKNN_NPU_CORE_2; break;
-            default: core_mask = RKNN_NPU_CORE_AUTO; break;
-        }
+        rknn_core_mask core_mask = core_id_to_mask(core_id);
 
         int ret = rknn_matmul_set_core_mask(ctx->ctx, core_mask);
         if (ret != RKNN_SUCC) {
-            // Handle error
+            fprintf(stderr,
+                "rknpu2: WARNING: rknn_matmul_set_core_mask failed for core_id=%d "
+                "(mask=%d), ret=%d. Falling back to RKNN_NPU_CORE_AUTO.\n",
+                core_id, (int)core_mask, ret);
+            rknn_matmul_set_core_mask(ctx->ctx, RKNN_NPU_CORE_AUTO);
         }
 
         matmul_ctx_cache[key] = ctx;
@@ -417,11 +442,11 @@ static void ggml_backend_rknpu_free(ggml_backend_t backend) {
 static void* get_tensor_real_ptr(const struct ggml_tensor* tensor) {
     if (!tensor || !tensor->data) return nullptr;
 
-    const auto& config = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
+    const auto& config   = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
     const auto* pipeline = config.resolve_op_support(tensor);
 
     if (pipeline) {
-        auto* ctx = (ggml_backend_rknpu_buffer_context*)tensor->buffer->context;
+        auto* ctx    = (ggml_backend_rknpu_buffer_context*)tensor->buffer->context;
         size_t offset = (uintptr_t)tensor->data - (uintptr_t)ctx->virtual_base;
 
         std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -477,7 +502,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
         const struct ggml_tensor* src0 = node->src[0]; // Weights      :  (K x N)
         const struct ggml_tensor* src1 = node->src[1]; // Activations  :  (M x K)
-        struct ggml_tensor* dst = node;
+        struct ggml_tensor*       dst  = node;
 
         const int M = (int)src1->ne[1];
         const int K = (int)src0->ne[0];
@@ -499,10 +524,10 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
         // Initializing Hadamard Transform Logic
         const bool is_hadamard = (pipeline->use_hadamard);
-        const int K_op = is_hadamard ? rknpu2_calibration::next_power_of_two(K) : K;
+        const int  K_op        = is_hadamard ? rknpu2_calibration::next_power_of_two(K) : K;
 
         const rknn_matmul_type matmul_type = pipeline->mm_type;
-        const int alignment = pipeline->n_align;
+        const int alignment                = pipeline->n_align;
 
         // Computing specific hardware segments
         int k_limit = config.max_k_limit;
@@ -522,25 +547,25 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         // Initializing variables
         const size_t num_active_segments = active_n_segments.size();
         std::vector<std::shared_ptr<rknpu_matmul_context>> matmul_ctxs(num_active_segments);
-        std::shared_ptr<rknn_tensor_mem> mem_A_shared;
-        std::vector<std::shared_ptr<rknn_tensor_mem>> mem_C_segments(num_active_segments);
+        std::shared_ptr<rknn_tensor_mem>                   mem_A_shared;
+        std::vector<std::shared_ptr<rknn_tensor_mem>>      mem_C_segments(num_active_segments);
 
         // Acquiring the B-matrix buffer
         ggml_backend_buffer_t src0_buffer = src0->buffer;
         auto* src0_buf_ctx = (ggml_backend_rknpu_buffer_context*)src0_buffer->context;
         size_t tensor_offset_in_virtual = (uintptr_t)src0->data - (uintptr_t)src0_buf_ctx->virtual_base;
 
-        int32_t b_domain_id = 0;
-        int tensor_fd = -1;
-        void* tensor_virt_addr = nullptr;
+        int32_t b_domain_id     = 0;
+        int     tensor_fd       = -1;
+        void*   tensor_virt_addr = nullptr;
         {
             std::lock_guard<std::mutex> lock(src0_buf_ctx->mutex);
             auto it = src0_buf_ctx->tensor_allocs.find(tensor_offset_in_virtual);
             GGML_ASSERT(it != src0_buf_ctx->tensor_allocs.end() && "B-matrix RKNN buffer not found");
 
-            tensor_fd = it->second.mem->fd;
+            tensor_fd        = it->second.mem->fd;
             tensor_virt_addr = it->second.mem->virt_addr;
-            b_domain_id = it->second.iommu_domain_id;
+            b_domain_id      = it->second.iommu_domain_id;
         }
 
         // Cleaning the C-matrix buffer
@@ -558,7 +583,8 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
         // Calculating the B-matrix scale
         std::vector<float> scales_B_grid;
-        if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8 || pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT4) {
+        if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8 ||
+            pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT4) {
             std::lock_guard<std::mutex> lock(src0_buf_ctx->mutex);
             auto it = src0_buf_ctx->quantized_tensor_scales.find(src0);
             GGML_ASSERT(it != src0_buf_ctx->quantized_tensor_scales.end() && "Quantized scales grid not found");
@@ -567,14 +593,14 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
         // Calculating tensor packed size
         size_t type_size_packed = 0;
-        if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_FP16) type_size_packed = 2;
+        if      (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_FP16) type_size_packed = 2;
         else if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8) type_size_packed = 1;
 
         // Computing K dimensions segments
         size_t current_offset_in_tensor = 0;
         for (size_t k_idx = 0; k_idx < all_k_segments.size(); ++k_idx) {
-            const auto& k_seg = all_k_segments[k_idx];
-            const int K_seg_op = k_seg.size_k;
+            const auto& k_seg    = all_k_segments[k_idx];
+            const int   K_seg_op = k_seg.size_k;
 
             // ===========================================
             // ========== 1. Preparing Contexts ==========
@@ -586,7 +612,8 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
                         // Getting matmul context from cache
                         matmul_ctxs[idx] = backend_ctx->get_matmul_ctx(
-                            (uintptr_t)tensor_virt_addr, offset_in_dma, M_op, K_seg_op, n_seg.size_n,
+                            (uintptr_t)tensor_virt_addr, offset_in_dma,
+                            M_op, K_seg_op, n_seg.size_n,
                             n_seg.core_id, matmul_type, b_domain_id
                         );
                         if (!matmul_ctxs[idx] || matmul_ctxs[idx]->ctx == 0) return GGML_STATUS_FAILED;
@@ -606,10 +633,14 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                             );
                             if (!mem) return GGML_STATUS_FAILED;
 
-                            auto deleter = [ctx = matmul_ctx->ctx](rknn_tensor_mem* m) { if (m) rknn_destroy_mem(ctx, m); };
+                            auto deleter = [ctx = matmul_ctx->ctx](rknn_tensor_mem* m) {
+                                if (m) rknn_destroy_mem(ctx, m);
+                            };
                             matmul_ctx->mem_B = std::shared_ptr<rknn_tensor_mem>(mem, deleter);
 
-                            RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctx->ctx, matmul_ctx->mem_B.get(), &matmul_ctx->io_attr.B), "set_io_mem B segment");
+                            RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctx->ctx, matmul_ctx->mem_B.get(),
+                                                              &matmul_ctx->io_attr.B),
+                                       "set_io_mem B segment");
 
                             matmul_ctx->b_bound = true;
                         }
@@ -618,7 +649,9 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 }
 
                 if (n_seg.size_n > 0) {
-                    current_offset_in_tensor += type_size_packed > 0 ? (size_t)n_seg.size_n * K_seg_op * type_size_packed : (size_t)n_seg.size_n * K_seg_op / 2;
+                    current_offset_in_tensor += type_size_packed > 0
+                        ? (size_t)n_seg.size_n * K_seg_op * type_size_packed
+                        : (size_t)n_seg.size_n * K_seg_op / 2;
                 }
             }
 
@@ -627,16 +660,18 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             // ===========================================
             std::vector<float> scales_A(M, 1.0f);
             {
-                auto cache_key = std::make_tuple(M_op, K_seg_op, (int)pipeline->npu_type_a, b_domain_id);
+                auto cache_key    = std::make_tuple(M_op, K_seg_op, (int)pipeline->npu_type_a, b_domain_id);
                 auto& matmul_ctx_0 = matmul_ctxs[0];
 
                 // Getting A-buffer from cache
-                mem_A_shared = get_tensor_buffer(backend_ctx, matmul_ctx_0->ctx, matmul_ctx_0->io_attr.A.size, cache_key, backend_ctx->a_buffer_cache);
+                mem_A_shared = get_tensor_buffer(backend_ctx, matmul_ctx_0->ctx,
+                                                 matmul_ctx_0->io_attr.A.size,
+                                                 cache_key, backend_ctx->a_buffer_cache);
                 if (!mem_A_shared) return GGML_STATUS_FAILED;
 
-                const float* x = (const float*)get_tensor_real_ptr(src1);
-                const int row_stride = (int)(src1->nb[1] / sizeof(float));
-                void* dst_base = mem_A_shared->virt_addr;
+                const float* x          = (const float*)get_tensor_real_ptr(src1);
+                const int    row_stride  = (int)(src1->nb[1] / sizeof(float));
+                void*        dst_base   = mem_A_shared->virt_addr;
 
                 #pragma omp parallel for
                 for (int m = 0; m < M; ++m) {
@@ -647,12 +682,17 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                     if (is_hadamard) {
                         std::vector<float> signed_row(K);
                         std::vector<float> full_hadamard_row(K_op);
-                        for(int k=0; k<K; ++k) signed_row[k] = src_row[k] * s_vec[k];
-                        rknpu2_calibration::hadamard_transform(full_hadamard_row.data(), signed_row.data(), K, K_op);
+                        for (int k = 0; k < K; ++k) signed_row[k] = src_row[k] * s_vec[k];
+                        rknpu2_calibration::hadamard_transform(
+                            full_hadamard_row.data(), signed_row.data(), K, K_op);
 
-                        memcpy(ready_row.data(), full_hadamard_row.data() + k_seg.offset_k, K_seg_op * sizeof(float));
+                        memcpy(ready_row.data(),
+                               full_hadamard_row.data() + k_seg.offset_k,
+                               K_seg_op * sizeof(float));
                     } else {
-                        memcpy(ready_row.data(), src_row + k_seg.offset_k, K_seg_op * sizeof(float));
+                        memcpy(ready_row.data(),
+                               src_row + k_seg.offset_k,
+                               K_seg_op * sizeof(float));
                     }
 
                     // Handling types and quantizations
@@ -683,10 +723,14 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
                 // Assigning A-matrix to all contexts for the parallel execution
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
-                    RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctxs[idx]->ctx, mem_A_shared.get(), &matmul_ctxs[idx]->io_attr.A), "set_io_mem A for core");
+                    RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctxs[idx]->ctx, mem_A_shared.get(),
+                                                      &matmul_ctxs[idx]->io_attr.A),
+                               "set_io_mem A for core");
                 }
 
-                RKNN_CHECK(rknn_mem_sync(matmul_ctxs[0]->ctx, mem_A_shared.get(), RKNN_MEMORY_SYNC_TO_DEVICE), "sync A TO_DEVICE");
+                RKNN_CHECK(rknn_mem_sync(matmul_ctxs[0]->ctx, mem_A_shared.get(),
+                                         RKNN_MEMORY_SYNC_TO_DEVICE),
+                           "sync A TO_DEVICE");
             }
 
             // ===========================================
@@ -695,14 +739,21 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             {
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
                     auto& matmul_ctx = matmul_ctxs[idx];
-                    auto cache_key = std::make_tuple(M_op, active_n_segments[idx].size_n, active_n_segments[idx].core_id, (int)pipeline->npu_type_c, b_domain_id);
+                    auto cache_key   = std::make_tuple(
+                        M_op, active_n_segments[idx].size_n,
+                        active_n_segments[idx].core_id,
+                        (int)pipeline->npu_type_c, b_domain_id);
 
                     // Getting C-buffer from cache
-                    mem_C_segments[idx] = get_tensor_buffer(backend_ctx, matmul_ctx->ctx, matmul_ctx->io_attr.C.size, cache_key, backend_ctx->c_buffer_cache);
+                    mem_C_segments[idx] = get_tensor_buffer(backend_ctx, matmul_ctx->ctx,
+                                                            matmul_ctx->io_attr.C.size,
+                                                            cache_key, backend_ctx->c_buffer_cache);
                     if (!mem_C_segments[idx]) return GGML_STATUS_FAILED;
 
-                    // Assigning C-matrix to current context for the parallel execution
-                    RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctx->ctx, mem_C_segments[idx].get(), &matmul_ctx->io_attr.C), "set_io_mem C");
+                    RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctx->ctx,
+                                                      mem_C_segments[idx].get(),
+                                                      &matmul_ctx->io_attr.C),
+                               "set_io_mem C");
                 }
             }
 
@@ -714,7 +765,8 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
                     int ret = rknn_matmul_run(matmul_ctxs[idx]->ctx);
                     if (ret != RKNN_SUCC) {
-                        // Handle error
+                        fprintf(stderr, "rknpu2: rknn_matmul_run failed for segment %zu, ret=%d\n",
+                                idx, ret);
                     }
                 }
             }
@@ -724,27 +776,29 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             // ===========================================
             {
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
-                    RKNN_CHECK(rknn_mem_sync(matmul_ctxs[idx]->ctx, mem_C_segments[idx].get(), RKNN_MEMORY_SYNC_FROM_DEVICE), "sync C FROM_DEVICE");
+                    RKNN_CHECK(rknn_mem_sync(matmul_ctxs[idx]->ctx,
+                                             mem_C_segments[idx].get(),
+                                             RKNN_MEMORY_SYNC_FROM_DEVICE),
+                               "sync C FROM_DEVICE");
                 }
 
                 const float hadamard_divisor = pipeline->use_hadamard ? (float)K_op : 1.0f;
 
                 #pragma omp parallel for
                 for (int m = 0; m < M; m++) {
-                    // Handling types and quantizations
                     switch (pipeline->npu_type_c) {
                         case rknpu2_configuration::NPU_TYPE_FP32: {
                             for (size_t idx = 0; idx < num_active_segments; idx++) {
-                                float scale_B = scales_B_grid.empty() ? 1.0f : scales_B_grid[k_idx * num_active_segments + idx];
+                                float scale_B      = scales_B_grid.empty() ? 1.0f : scales_B_grid[k_idx * num_active_segments + idx];
                                 float dequant_scale = (scales_A[m] * scale_B) / hadamard_divisor;
 
-                                int N_offset = active_n_segments[idx].offset_n;
-                                int N_segment = active_n_segments[idx].size_n;
-                                float* src_segment_base = (float*)mem_C_segments[idx]->virt_addr;
-                                float* dst_ptr = dst_data + (size_t)m * N + N_offset;
-                                float* src_ptr = src_segment_base + (size_t)m * N_segment;
+                                int    N_offset          = active_n_segments[idx].offset_n;
+                                int    N_segment         = active_n_segments[idx].size_n;
+                                float* src_segment_base  = (float*)mem_C_segments[idx]->virt_addr;
+                                float* dst_ptr           = dst_data + (size_t)m * N + N_offset;
+                                float* src_ptr           = src_segment_base + (size_t)m * N_segment;
 
-                                for(int n=0; n<N_segment; ++n) {
+                                for (int n = 0; n < N_segment; ++n) {
                                     dst_ptr[n] += src_ptr[n] * dequant_scale;
                                 }
                             }
@@ -753,15 +807,15 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
                         case rknpu2_configuration::NPU_TYPE_INT32: {
                             for (size_t idx = 0; idx < num_active_segments; idx++) {
-                                float scale_B = scales_B_grid.empty() ? 1.0f : scales_B_grid[k_idx * num_active_segments + idx];
-                                float dequant_scale = (scales_A[m] * scale_B) / hadamard_divisor;
+                                float   scale_B      = scales_B_grid.empty() ? 1.0f : scales_B_grid[k_idx * num_active_segments + idx];
+                                float   dequant_scale = (scales_A[m] * scale_B) / hadamard_divisor;
 
-                                int N_offset = active_n_segments[idx].offset_n;
-                                int N_segment = active_n_segments[idx].size_n;
-                                float* dst_ptr = dst_data + (size_t)m * N + N_offset;
-                                int32_t* src_ptr = (int32_t*)mem_C_segments[idx]->virt_addr + (size_t)m * N_segment;
+                                int      N_offset  = active_n_segments[idx].offset_n;
+                                int      N_segment = active_n_segments[idx].size_n;
+                                float*   dst_ptr   = dst_data + (size_t)m * N + N_offset;
+                                int32_t* src_ptr   = (int32_t*)mem_C_segments[idx]->virt_addr + (size_t)m * N_segment;
 
-                                for(int n=0; n<N_segment; ++n) {
+                                for (int n = 0; n < N_segment; ++n) {
                                     dst_ptr[n] += (float)src_ptr[n] * dequant_scale;
                                 }
                             }
@@ -770,15 +824,15 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
                         case rknpu2_configuration::NPU_TYPE_INT16: {
                             for (size_t idx = 0; idx < num_active_segments; idx++) {
-                                float scale_B = scales_B_grid.empty() ? 1.0f : scales_B_grid[k_idx * num_active_segments + idx];
-                                float dequant_scale = (scales_A[m] * scale_B) / hadamard_divisor;
+                                float   scale_B      = scales_B_grid.empty() ? 1.0f : scales_B_grid[k_idx * num_active_segments + idx];
+                                float   dequant_scale = (scales_A[m] * scale_B) / hadamard_divisor;
 
-                                int N_offset = active_n_segments[idx].offset_n;
-                                int N_segment = active_n_segments[idx].size_n;
-                                float* dst_ptr = dst_data + (size_t)m * N + N_offset;
-                                int16_t* src_ptr = (int16_t*)mem_C_segments[idx]->virt_addr + (size_t)m * N_segment;
+                                int      N_offset  = active_n_segments[idx].offset_n;
+                                int      N_segment = active_n_segments[idx].size_n;
+                                float*   dst_ptr   = dst_data + (size_t)m * N + N_offset;
+                                int16_t* src_ptr   = (int16_t*)mem_C_segments[idx]->virt_addr + (size_t)m * N_segment;
 
-                                for(int n=0; n<N_segment; ++n) {
+                                for (int n = 0; n < N_segment; ++n) {
                                     dst_ptr[n] += (float)src_ptr[n] * dequant_scale;
                                 }
                             }
@@ -786,7 +840,6 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                         }
 
                         default:
-                            // This should not be reached if config is correct
                             break;
                     }
                 }
@@ -804,13 +857,12 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
 // Function for calculating a real tensor size for the NPU
 static size_t get_tensor_packed_size(const struct ggml_tensor * tensor) {
-    const auto& config = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
+    const auto& config   = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
     const auto* pipeline = config.resolve_op_support(tensor);
 
     if (pipeline) {
-        const int K = (int)tensor->ne[0];
-        const int N = (int)tensor->ne[1];
-
+        const int K    = (int)tensor->ne[0];
+        const int N    = (int)tensor->ne[1];
         const int K_op = pipeline->use_hadamard ? rknpu2_calibration::next_power_of_two(K) : K;
 
         int k_limit = config.max_k_limit;
@@ -825,13 +877,12 @@ static size_t get_tensor_packed_size(const struct ggml_tensor * tensor) {
         for (const auto& k_seg : k_segments) {
             for (const auto& seg : n_segments) {
                 if (seg.size_n > 0) {
-                    if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT4) {
+                    if      (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT4)
                         total_size += (size_t)seg.size_n * k_seg.size_k / 2;
-                    } else if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8) {
+                    else if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8)
                         total_size += (size_t)seg.size_n * k_seg.size_k;
-                    } else if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_FP16) {
+                    else if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_FP16)
                         total_size += (size_t)seg.size_n * k_seg.size_k * 2;
-                    }
                 }
             }
         }
@@ -843,7 +894,6 @@ static size_t get_tensor_packed_size(const struct ggml_tensor * tensor) {
 static void ggml_backend_rknpu_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_rknpu_buffer_context * ctx = (ggml_backend_rknpu_buffer_context *)buffer->context;
 
-    // Freeing an every individual RKNN buffer using the allocator context
     for (auto& pair : ctx->tensor_allocs) {
         if (pair.second.mem) {
             rknn_matmul_ctx alloc_ctx = g_domain_manager.get_allocator_context(pair.second.iommu_domain_id);
@@ -852,9 +902,7 @@ static void ggml_backend_rknpu_buffer_free_buffer(ggml_backend_buffer_t buffer) 
         }
     }
 
-    // Freeing the virtual memory block
     munmap(ctx->virtual_base, ctx->total_size);
-
     delete ctx;
 }
 
@@ -866,13 +914,12 @@ static void * ggml_backend_rknpu_buffer_get_base(ggml_backend_buffer_t buffer) {
 static enum ggml_status ggml_backend_rknpu_buffer_init_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor) {
     auto * ctx = (ggml_backend_rknpu_buffer_context *)buffer->context;
 
-    const auto& config = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
+    const auto& config   = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
     const auto* pipeline = config.resolve_op_support(tensor);
 
-    // Initialize tensor only if it is supported by the pipeline
     if (pipeline) {
         size_t offset = (uintptr_t)tensor->data - (uintptr_t)ctx->virtual_base;
-        size_t size = get_tensor_packed_size(tensor);
+        size_t size   = get_tensor_packed_size(tensor);
         ctx->get_tensor_allocation(offset, size);
     }
 
@@ -902,6 +949,24 @@ static void dequantize_row(
     } else if (tensor->type == GGML_TYPE_Q4_0) {
         const block_q4_0* src = (const block_q4_0*)raw_data;
         dequantize_row_q4_0(src + (size_t)n * (K / QK4_0), row_out, K);
+    } else if (tensor->type == GGML_TYPE_Q4_K) {
+        const block_q4_K* src = (const block_q4_K*)raw_data;
+        dequantize_row_q4_K(src + (size_t)n * (K / QK_K), row_out, K);
+    } else if (tensor->type == GGML_TYPE_Q4_1) {
+        const block_q4_1* src = (const block_q4_1*)raw_data;
+        dequantize_row_q4_1(src + (size_t)n * (K / QK4_1), row_out, K);
+    } else if (tensor->type == GGML_TYPE_Q5_0) {
+        const block_q5_0* src = (const block_q5_0*)raw_data;
+        dequantize_row_q5_0(src + (size_t)n * (K / QK5_0), row_out, K);
+    } else if (tensor->type == GGML_TYPE_Q5_K) {
+        const block_q5_K* src = (const block_q5_K*)raw_data;
+        dequantize_row_q5_K(src + (size_t)n * (K / QK_K), row_out, K);
+    } else if (tensor->type == GGML_TYPE_Q3_K) {
+        const block_q3_K* src = (const block_q3_K*)raw_data;
+        dequantize_row_q3_K(src + (size_t)n * (K / QK_K), row_out, K);
+    } else if (tensor->type == GGML_TYPE_Q2_K) {
+        const block_q2_K* src = (const block_q2_K*)raw_data;
+        dequantize_row_q2_K(src + (size_t)n * (K / QK_K), row_out, K);
     } else {
         GGML_ASSERT(false && "Unsupported weight type for NPU pipeline");
     }
@@ -945,7 +1010,9 @@ static void dequantize_tensor_segment(
                 memcpy(row_processed.data(), row_raw.data(), K * sizeof(float));
             }
 
-            memcpy(&out_segment[i * k_seg.size_k], &row_processed[k_seg.offset_k], k_seg.size_k * sizeof(float));
+            memcpy(&out_segment[i * k_seg.size_k],
+                   &row_processed[k_seg.offset_k],
+                   k_seg.size_k * sizeof(float));
         } else {
             memset(&out_segment[i * k_seg.size_k], 0, k_seg.size_k * sizeof(float));
         }
@@ -1000,7 +1067,7 @@ static void pack_native(
     GGML_ASSERT(k_segment % k_align == 0 && "k_segment must be aligned to k_align");
     GGML_ASSERT(n_segment % n_align == 0 && "n_segment must be aligned to n_align");
 
-    const size_t k_sub_bytes     = (size_t)k_align * element_bits / 8;
+    const size_t k_sub_bytes    = (size_t)k_align * element_bits / 8;
     const size_t src_row_bytes  = (size_t)K_total * element_bits / 8;
     const size_t n_blocks       = n_segment / n_align;
     const size_t k_blocks       = k_segment / k_align;
@@ -1039,17 +1106,17 @@ static size_t pack_tensor_segment(
     const MatrixSegmentN & n_seg,
     const rknpu2_configuration::Rknpu2HardwarePipeline * pipeline)
 {
-    int element_bits = 0;
-    size_t segment_packed_size = 0;
+    int    element_bits         = 0;
+    size_t segment_packed_size  = 0;
 
     if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_FP16) {
-        element_bits = 16;
+        element_bits        = 16;
         segment_packed_size = (size_t)n_seg.size_n * k_seg.size_k * 2;
     } else if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8) {
-        element_bits = 8;
+        element_bits        = 8;
         segment_packed_size = (size_t)n_seg.size_n * k_seg.size_k;
     } else if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT4) {
-        element_bits = 4;
+        element_bits        = 4;
         segment_packed_size = (size_t)n_seg.size_n * k_seg.size_k / 2;
     }
 
@@ -1064,14 +1131,14 @@ static size_t pack_tensor_segment(
 static void ggml_backend_rknpu_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     auto * ctx = (ggml_backend_rknpu_buffer_context *) buffer->context;
 
-    const auto& config = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
+    const auto& config   = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
     const auto* pipeline = config.resolve_op_support(tensor);
 
     size_t tensor_offset_in_virtual = (uintptr_t)tensor->data - (uintptr_t)ctx->virtual_base;
 
     if (pipeline) {
-        const int K = (int)tensor->ne[0];
-        const int N = (int)tensor->ne[1];
+        const int K    = (int)tensor->ne[0];
+        const int N    = (int)tensor->ne[1];
         const int K_op = pipeline->use_hadamard ? rknpu2_calibration::next_power_of_two(K) : K;
 
         // Initializing Hadamard Transform Logic
@@ -1080,7 +1147,7 @@ static void ggml_backend_rknpu_buffer_set_tensor(ggml_backend_buffer_t buffer, s
             std::mt19937 gen(reinterpret_cast<uintptr_t>(tensor));
             std::uniform_int_distribution<int> distrib(0, 1);
 
-            for(int k = 0; k < K_op; ++k) {
+            for (int k = 0; k < K_op; ++k) {
                 s_vec[k] = (distrib(gen) == 0) ? -1.0f : 1.0f;
             }
 
@@ -1096,14 +1163,14 @@ static void ggml_backend_rknpu_buffer_set_tensor(ggml_backend_buffer_t buffer, s
 
         // Allocating a new buffer for a tensor
         size_t required_size = get_tensor_packed_size(tensor);
-        auto alloc = ctx->get_tensor_allocation(tensor_offset_in_virtual, required_size);
+        auto   alloc         = ctx->get_tensor_allocation(tensor_offset_in_virtual, required_size);
         uint8_t* tensor_dma_ptr = (uint8_t*)alloc.mem->virt_addr;
 
         // Computing specific hardware segments
         auto k_segments = compute_k_segments(K_op, k_limit, pipeline->k_align);
         auto n_segments = compute_n_segments(N, config.active_cores, pipeline->n_align);
 
-        std::vector<float> seg_fp32;
+        std::vector<float>   seg_fp32;
         std::vector<uint8_t> seg_npu;
         uint8_t* current_write_ptr = tensor_dma_ptr + offset;
 
@@ -1115,7 +1182,9 @@ static void ggml_backend_rknpu_buffer_set_tensor(ggml_backend_buffer_t buffer, s
                 if (n_seg.size_n == 0) continue;
 
                 // Dequantizing the block
-                dequantize_tensor_segment(seg_fp32, tensor, ctx, data, K, N, K_op, k_seg, n_seg, pipeline->use_hadamard);
+                dequantize_tensor_segment(seg_fp32, tensor, ctx, data,
+                                          K, N, K_op, k_seg, n_seg,
+                                          pipeline->use_hadamard);
 
                 // Calculating local scale of the block
                 float block_scale = 1.0f;
@@ -1199,8 +1268,8 @@ static ggml_backend_buffer_t ggml_backend_rknpu_buffer_type_alloc_buffer(ggml_ba
     // Initializing buffer context
     ggml_backend_rknpu_buffer_context * ctx = new ggml_backend_rknpu_buffer_context();
     ctx->virtual_base = virtual_base;
-    ctx->total_size = size;
-    ctx->name = "rknpu_virtual_buffer";
+    ctx->total_size   = size;
+    ctx->name         = "rknpu_virtual_buffer";
 
     static const ggml_backend_buffer_i rknpu_buffer_interface = {
         /* .free_buffer   = */ ggml_backend_rknpu_buffer_free_buffer,
@@ -1244,7 +1313,7 @@ static const char * ggml_backend_rknpu_device_get_description(ggml_backend_dev_t
 
 static void ggml_backend_rknpu_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     UNUSED(dev);
-    *free = 0;
+    *free  = 0;
     *total = 0;
 }
 
@@ -1254,22 +1323,21 @@ static enum ggml_backend_dev_type ggml_backend_rknpu_device_get_type(ggml_backen
 }
 
 static void ggml_backend_rknpu_device_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
-    props->name = ggml_backend_rknpu_device_get_name(dev);
+    props->name        = ggml_backend_rknpu_device_get_name(dev);
     props->description = ggml_backend_rknpu_device_get_description(dev);
-    props->type = ggml_backend_rknpu_device_get_type(dev);
+    props->type        = ggml_backend_rknpu_device_get_type(dev);
     ggml_backend_rknpu_device_get_memory(dev, &props->memory_free, &props->memory_total);
-    props->device_id = NULL;
+    props->device_id   = NULL;
 
-    props->caps.async = false;
-    props->caps.host_buffer = false;
+    props->caps.async              = false;
+    props->caps.host_buffer        = false;
     props->caps.buffer_from_host_ptr = false;
-    props->caps.events = false;
+    props->caps.events             = false;
 }
 
 static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     UNUSED(dev);
 
-    // Getting the current device configuration
     const auto& config = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
 
     switch (op->op) {
@@ -1280,7 +1348,7 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
             const struct ggml_tensor * src0 = op->src[0]; // Weights
             const struct ggml_tensor * src1 = op->src[1]; // Activations
 
-            // Searching for available hardware pipeline for this tensor
+            // No pipeline for this tensor type → CPU backend handles it
             const auto* pipeline = config.resolve_op_support(src0);
             if (!pipeline) {
                 return false;
@@ -1309,7 +1377,7 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
 
             // Checking for exact dimensions
             if (src1->ne[0] != src0->ne[0]) {
-                 return false;
+                return false;
             }
 
             // Checking contiguous memory
@@ -1324,14 +1392,46 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Backend initialisation
+//
+// Device selection priority (same as Rknpu2ConfigManager constructor):
+//   1. RKNPU_DEVICE env var  → explicit user override
+//   2. Auto-detected SoC     → reads /proc/device-tree/compatible
+//   3. Warn + default RK3588 → last-resort fallback
+//
+// The constructor of Rknpu2ConfigManager already performs this logic, so here
+// we simply confirm the selected device and bail out if none was found.
+// We do NOT override with a hardcoded "RK3588" default any more — that was the
+// source of the "Illegal job core_mask 4" errors on RK3576.
+// ---------------------------------------------------------------------------
 static ggml_backend_t ggml_backend_rknpu_device_init_backend(ggml_backend_dev_t dev, const char * params) {
     UNUSED(dev);
     UNUSED(params);
 
-    // Fetch device from environment variable, default to RK3588 if not set
+    auto& cfg_mgr = rknpu2_configuration::Rknpu2ConfigManager::get_instance();
+
+    // Allow RKNPU_DEVICE to re-select at backend-init time (in case the
+    // singleton was constructed before the env var was set, though that is
+    // unusual in practice).
     const char* env_device = std::getenv("RKNPU_DEVICE");
-    std::string target_device = env_device ? env_device : "RK3588";
-    if (!rknpu2_configuration::Rknpu2ConfigManager::get_instance().select_device(target_device)) return NULL;
+    if (env_device && *env_device) {
+        std::string requested(env_device);
+        if (!cfg_mgr.select_device(requested)) {
+            fprintf(stderr,
+                "rknpu2: ERROR: RKNPU_DEVICE='%s' is not a recognised device. "
+                "Known values: RK3588, RK3576.\n", env_device);
+            return NULL;
+        }
+        fprintf(stderr, "rknpu2: backend init: using device '%s' (from RKNPU_DEVICE)\n",
+                env_device);
+    } else {
+        // Config manager already selected the right device in its constructor.
+        // Just print which one is active so the user can verify.
+        const auto& active = cfg_mgr.get_current_config();
+        fprintf(stderr, "rknpu2: backend init: active device '%s' (auto-detected or default)\n",
+                active.device_name.c_str());
+    }
 
     ggml_backend_rknpu_context * ctx = new ggml_backend_rknpu_context();
 
